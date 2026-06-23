@@ -73,9 +73,9 @@ self-hosted status monitor in one small binary.
 
 ## Limitations
 
-- **HTTPS only.** `http_get` is TLS-only, so watch `https://` URLs — a plain
-  `http://` watch always reads as down (`error: scheme`). (This is the gap
-  machin-watch surfaced; plain-HTTP support belongs in machin's HTTP client.)
+- **Watches `http://` and `https://`.** (machin-watch surfaced the gap that the
+  HTTP client was TLS-only; machin **v0.39.0** added plain-HTTP support, so both
+  schemes now work.)
 - Checks run **sequentially**; a wall of slow/timed-out watches lengthens a cycle
   (each request has a ~5 s timeout). Fine for a handful; concurrency is a natural
   next step (goroutines + a channel, like [machin-pool](https://github.com/javimosch/machin-pool)).

@@ -66,8 +66,7 @@ systemd service, `Restart=always`, absolute `WATCH_DB`, and the notify env set �
 
 ## Gotchas
 
-- **HTTPS only** — `http_get` is TLS-only; a plain `http://` watch always reads as
-  down (`error: scheme`). Watch `https://` URLs.
+- Watches both `http://` and `https://` (machin v0.39.0 added plain-HTTP to the client).
 - Checks are **sequential** (each request ~5 s timeout); keep the watch list modest
   or expect cycle time to grow with the number of down/slow targets.
 - Run the **machin-notify hub first** — `machin-watch` only alerts if it can reach
