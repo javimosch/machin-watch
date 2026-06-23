@@ -1,0 +1,242 @@
+// machin-watch — a tiny uptime monitor, written in machin (MFL). Polls a list of
+// URLs on a per-watch interval and, on every up<->down transition, fires an alert
+// through a machin-notify hub (Discord/Telegram). Composes http_get (status/err),
+// SQLite (watch list + state), sleep (the loop), and a raw-socket POST to the hub.
+//
+//   machin-watch add https://example.com --name site --every 60s --channel alerts
+//   machin-watch list
+//   machin-watch check                  one-shot check of every watch (prints state)
+//   machin-watch daemon                 run the monitor loop
+//
+// Alerts need a running machin-notify hub: set WATCH_NOTIFY_TOKEN (+ a per-watch
+// --channel or WATCH_NOTIFY_CHANNEL); WATCH_NOTIFY_ADDR defaults to 127.0.0.1:48090.
+
+func DB_PATH() (s) { s = env("WATCH_DB")  if s == "" { s = "watch.db" } }
+func TICK_MS() (n) { n = 5000 }            // daemon wakes this often; checks watches that are due
+
+func open_db() (db) {
+    db = sqlite_open(DB_PATH())
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS watch(name TEXT PRIMARY KEY, url TEXT, interval_s INTEGER, channel TEXT, last_status INTEGER, state TEXT, last_check INTEGER, since INTEGER)")
+}
+
+// ---- JSON helpers (for the notify POST) ----
+
+func json_escape(s) (o) {
+    o = s
+    o = replace(o, "\\", "\\\\")
+    o = replace(o, "\"", "\\\"")
+    o = replace(o, "\n", "\\n")
+    o = replace(o, "\r", "\\r")
+    o = replace(o, "\t", "\\t")
+}
+func jstr(s, path) (v) {
+    raw, _ := json_get(s, path)
+    v = raw
+    if len(raw) >= 2 {
+        if charat(raw, 0) == "\"" {
+            if charat(raw, len(raw) - 1) == "\"" { v = substr(raw, 1, len(raw) - 1) }
+        }
+    }
+}
+
+// ---- duration parsing / formatting ----
+
+func parse_dur(s) (secs) {
+    n := len(s)
+    if n == 0 { secs = 60  return }
+    unit := substr(s, n - 1, n)
+    if unit == "s" { secs = parse_int(substr(s, 0, n - 1))  return }
+    if unit == "m" { secs = parse_int(substr(s, 0, n - 1)) * 60  return }
+    if unit == "h" { secs = parse_int(substr(s, 0, n - 1)) * 3600  return }
+    if unit == "d" { secs = parse_int(substr(s, 0, n - 1)) * 86400  return }
+    secs = parse_int(s)                    // bare number = seconds
+}
+func dur_str(secs) (s) {
+    if secs < 60 { s = str(secs) + "s"  return }
+    if secs < 3600 { s = str(secs / 60) + "m"  return }
+    if secs < 86400 { s = str(secs / 3600) + "h"  return }
+    s = str(secs / 86400) + "d"
+}
+
+// ---- alerting through a machin-notify hub (localhost HTTP, Bearer token) ----
+
+func notify(msg, channel) {
+    token := env("WATCH_NOTIFY_TOKEN")
+    if token == "" { return }
+    ch := channel
+    if ch == "" { ch = env("WATCH_NOTIFY_CHANNEL") }
+    if ch == "" { return }
+    addr := env("WATCH_NOTIFY_ADDR")
+    if addr == "" { addr = "127.0.0.1:48090" }
+    host := addr
+    port := 48090
+    ci := index(addr, ":")
+    if ci >= 0 {
+        host = substr(addr, 0, ci)
+        port = parse_int(substr(addr, ci + 1, len(addr)))
+    }
+    body := "{\"channel\":\"" + json_escape(ch) + "\",\"message\":\"" + json_escape(msg) + "\"}"
+    fd := dial(host, port)
+    if fd < 0 { return }
+    write(fd, "POST /notify HTTP/1.1\r\nHost: " + addr + "\r\nAuthorization: Bearer " + token + "\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body)
+    read(fd)
+    close(fd)
+}
+
+// ---- the check: one watch, update state, alert on transition ----
+
+func check_one(db, name, url, channel, oldstate, since) {
+    status, _, err := http_get(url)
+    up := false
+    if err == "" {
+        if status >= 200 {
+            if status < 400 { up = true }
+        }
+    }
+    newstate := "down"
+    if up { newstate = "up" }
+    reason := "status " + str(status)
+    if err != "" { reason = "error: " + err }
+
+    now_t := now()
+    changed := false
+    if oldstate == "" {
+        changed = true
+        if up == false { notify("🔴 DOWN — " + name + " (" + url + ")\n" + reason, channel) }
+    } else {
+        if newstate != oldstate {
+            changed = true
+            if up {
+                notify("🟢 UP — " + name + " (" + url + ") recovered after " + dur_str(now_t - since), channel)
+            } else {
+                notify("🔴 DOWN — " + name + " (" + url + ")\n" + reason, channel)
+            }
+        }
+    }
+
+    if changed {
+        sqlite_exec(db, "UPDATE watch SET last_status=?, state=?, last_check=?, since=? WHERE name=?", []string{str(status), newstate, str(now_t), str(now_t), name})
+    } else {
+        sqlite_exec(db, "UPDATE watch SET last_status=?, last_check=? WHERE name=?", []string{str(status), str(now_t), name})
+    }
+    println(name + "  " + url + "  -> " + newstate + " (" + reason + ")")
+}
+
+// iterate watches; `force` ignores the per-watch interval (used by `check`)
+func check_all(db, force) {
+    rows := sqlite_query(db, "SELECT name,url,channel,interval_s,state,last_check,since FROM watch ORDER BY name")
+    i := 0
+    for i < 1000 {
+        nm, e := json_get(rows, "[" + str(i) + "].name")
+        if e != "" { break }
+        name := jstr(rows, "[" + str(i) + "].name")
+        url := jstr(rows, "[" + str(i) + "].url")
+        channel := jstr(rows, "[" + str(i) + "].channel")
+        ivs, _ := json_get(rows, "[" + str(i) + "].interval_s")
+        lc, _ := json_get(rows, "[" + str(i) + "].last_check")
+        state := jstr(rows, "[" + str(i) + "].state")
+        sn, _ := json_get(rows, "[" + str(i) + "].since")
+        due := force
+        if parse_int(lc) + parse_int(ivs) <= now() { due = true }
+        if due { check_one(db, name, url, channel, state, parse_int(sn)) }
+        i = i + 1
+    }
+}
+
+func run_daemon() {
+    db := open_db()
+    sqlite_close(db)
+    println("machin-watch daemon (tick " + str(TICK_MS() / 1000) + "s, db " + DB_PATH() + ")")
+    for {
+        d := open_db()
+        check_all(d, false)
+        sqlite_close(d)
+        sleep(TICK_MS())
+    }
+}
+
+// ---- CLI ----
+
+func cmd_add(a) {
+    url := a[2]
+    name := url
+    every := "60s"
+    channel := ""
+    i := 3
+    for i + 1 < len(a) {
+        if a[i] == "--name" { name = a[i + 1] }
+        if a[i] == "--every" { every = a[i + 1] }
+        if a[i] == "--channel" { channel = a[i + 1] }
+        i = i + 2
+    }
+    db := open_db()
+    sqlite_exec(db, "INSERT OR REPLACE INTO watch(name,url,interval_s,channel,last_status,state,last_check,since) VALUES(?,?,?,?,0,'',0,?)", []string{name, url, str(parse_dur(every)), channel, str(now())})
+    sqlite_close(db)
+    println("watching \"" + name + "\" -> " + url + " every " + every + " (" + str(parse_dur(every)) + "s)")
+}
+
+func cmd_remove(name) {
+    db := open_db()
+    sqlite_exec(db, "DELETE FROM watch WHERE name=? OR url=?", []string{name, name})
+    sqlite_close(db)
+    println("removed " + name)
+}
+
+func cmd_list() {
+    db := open_db()
+    rows := sqlite_query(db, "SELECT name,url,state,interval_s,last_status FROM watch ORDER BY name")
+    sqlite_close(db)
+    i := 0
+    for i < 1000 {
+        nm, e := json_get(rows, "[" + str(i) + "].name")
+        if e != "" { break }
+        st := jstr(rows, "[" + str(i) + "].state")
+        mark := "?"
+        if st == "up" { mark = "UP  " }
+        if st == "down" { mark = "DOWN" }
+        sc, _ := json_get(rows, "[" + str(i) + "].last_status")
+        iv, _ := json_get(rows, "[" + str(i) + "].interval_s")
+        println("  [" + mark + "] " + jstr(rows, "[" + str(i) + "].name") + "  " + jstr(rows, "[" + str(i) + "].url") + "  (" + str(parse_int(iv)) + "s, last " + sc + ")")
+        i = i + 1
+    }
+    if i == 0 { println("  (no watches — add one: machin-watch add <url>)") }
+}
+
+func usage() {
+    println("machin-watch - a tiny uptime monitor (alerts via machin-notify)")
+    println("")
+    println("  machin-watch add <url> [--name x] [--every 60s] [--channel alerts]")
+    println("  machin-watch list")
+    println("  machin-watch remove <name|url>")
+    println("  machin-watch check        one-shot check of all watches")
+    println("  machin-watch daemon       run the monitor loop")
+    println("")
+    println("  alerts: set WATCH_NOTIFY_TOKEN (+ --channel or WATCH_NOTIFY_CHANNEL);")
+    println("          WATCH_NOTIFY_ADDR defaults to 127.0.0.1:48090")
+}
+
+func main() {
+    a := args()
+    if len(a) < 2 { usage()  exit(2) }
+    cmd := a[1]
+    if cmd == "daemon" { run_daemon()  return }
+    if cmd == "list" { cmd_list()  return }
+    if cmd == "check" {
+        db := open_db()
+        check_all(db, true)
+        sqlite_close(db)
+        return
+    }
+    if cmd == "add" {
+        if len(a) >= 3 { cmd_add(a)  return }
+        println("usage: machin-watch add <url> [--name x] [--every 60s] [--channel alerts]")
+        exit(2)
+    }
+    if cmd == "remove" {
+        if len(a) >= 3 { cmd_remove(a[2])  return }
+        println("usage: machin-watch remove <name|url>")
+        exit(2)
+    }
+    usage()
+    exit(2)
+}
